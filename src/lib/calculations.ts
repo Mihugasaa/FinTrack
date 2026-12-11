@@ -537,13 +537,19 @@ export function calculatePaymentDueDateDetail(
 export function getBestCardRecommendation(
   cards: PaymentMethod[],
   referenceDate: Date = new Date(),
-  utilizationByCard: Record<string, number> = {}
+  utilizationByCard: Record<string, number> = {},
+  options: {
+    /** Sueldo con el que se cierra un faltante previsto (YYYY-MM-DD). Una tarjeta cuyo
+     *  pago de hoy venza antes o ese mismo día sumaría a ese faltante. */
+    gapEndDate?: string | null;
+  } = {}
 ): {
   recommendedCard?: PaymentMethod;
   creditDays: number;
   reason: string;
-  allRanked: { card: PaymentMethod; creditDays: number; daysUntilClose: number; utilization: number }[];
+  allRanked: { card: PaymentMethod; creditDays: number; daysUntilClose: number; utilization: number; dueDate: string; dueInGap: boolean }[];
 } {
+  const { gapEndDate = null } = options;
   const creditCards = cards.filter(c => c.type === 'credit' && c.isActive && c.billingCloseDay);
   if (creditCards.length === 0) {
     return {
@@ -581,42 +587,41 @@ export function getBestCardRecommendation(
     const daysUntilClose = Math.max(0, daysUntilDate(nextEffectiveCloseDateStr, referenceDate));
 
     const utilization = Math.max(0, Math.min(100, utilizationByCard[card.id] ?? 0));
+    const dueInGap = !!gapEndDate && dueDateStr <= gapEndDate;
 
     return {
       card,
       creditDays,
       daysUntilClose,
-      utilization
+      utilization,
+      dueDate: dueDateStr,
+      dueInGap
     };
   });
 
   // Orden: primero las tarjetas con utilización sana (una tarjeta casi al tope no
   // conviene para cuidar el historial crediticio ni cabría el consumo); dentro de
   // cada grupo, la que da más días de crédito sin intereses; a igualdad, la de
-  // menor utilización.
+  // menor utilización. Si hay un faltante previsto antes del sueldo, van al final las
+  // tarjetas cuyo pago de hoy vencería dentro de ese tramo (lo agrandarían).
   evaluated.sort((a, b) => {
     const aRisky = a.utilization >= 80 ? 1 : 0;
     const bRisky = b.utilization >= 80 ? 1 : 0;
     if (aRisky !== bRisky) return aRisky - bRisky;
+    if (a.dueInGap !== b.dueInGap) return a.dueInGap ? 1 : -1;
     if (b.creditDays !== a.creditDays) return b.creditDays - a.creditDays;
     return a.utilization - b.utilization;
   });
 
   const best = evaluated[0];
-  const curM = referenceDate.getMonth() + 1;
-  const curY = referenceDate.getFullYear();
-  const nextCloseInfo = getEffectiveBillingCloseDate(curY, curM, best.card.billingCloseDay || 1);
-  const targetCloseInfo = todayStr > nextCloseInfo.effectiveDate
-    ? getEffectiveBillingCloseDate(curM === 12 ? curY + 1 : curY, curM === 12 ? 1 : curM + 1, best.card.billingCloseDay || 1)
-    : nextCloseInfo;
-
-  const dueDateFormatted = formatDisplayDate(calculatePaymentDueDate(todayStr, best.card));
-  const remainingDaysLabel = best.daysUntilClose === 1 ? 'queda 1 día' : `quedan ${best.daysUntilClose} días`;
-  let reason = `Tu próximo corte es el día ${best.card.billingCloseDay}${targetCloseInfo.wasAdjusted ? ` (adelantado al ${formatDisplayDate(targetCloseInfo.effectiveDate)})` : ''} (${remainingDaysLabel}). Tus consumos de hoy vencerán el ${dueDateFormatted}.`;
+  const [, dueM, dueD] = best.dueDate.split('-');
+  const afterSalary = !!gapEndDate && best.dueDate > gapEndDate;
+  let reason = `Lo que compres hoy lo pagas el ${dueD}/${dueM}${afterSalary ? ', después de tu sueldo' : ''}.`;
+  const usedPct = Math.round(best.utilization);
   if (best.utilization >= 80) {
-    reason += ` Atención: tu línea está al ${Math.round(best.utilization)}% de uso. Te sugerimos amortizar consumos previos antes de registrar nuevos gastos.`;
+    reason += ` Ya usas el ${usedPct}% de la línea. Conviene pagar parte de lo que debes antes de seguir usándola.`;
   } else if (best.utilization > 30) {
-    reason += ` Nivel de uso al ${Math.round(best.utilization)}% de la línea (recomendado: hasta 30%).`;
+    reason += ` Ya usas el ${usedPct}% de la línea.`;
   }
 
   return {
@@ -927,6 +932,8 @@ export function computeCardBillingAmortization(params: {
   const unpaidUsdByMonth = new Map<string, number>();
   const unpaidTotalPenByMonth = new Map<string, number>();
   const unpaidUsdInPenByMonth = new Map<string, number>();
+  // Parte impaga que ya está en un estado de cuenta cerrado (facturada), por mes de vencimiento
+  const unpaidBilledTotalPenByMonth = new Map<string, number>();
   const billedPenByMonth = new Map<string, number>();
   const billedUsdByMonth = new Map<string, number>();
   const paidInAdvanceByMonth = new Map<string, number>();
@@ -1198,6 +1205,10 @@ export function computeCardBillingAmortization(params: {
       const isClosed = todayStrAmort >= closeDate;
       const isOverdue = todayStrAmort > dueDate && (unpaidPen > 0.009 || unpaidUsd > 0.009);
 
+      if (isClosed && unpaidTotalPen > 0.005) {
+        unpaidBilledTotalPenByMonth.set(b.monthKey, round2((unpaidBilledTotalPenByMonth.get(b.monthKey) || 0) + unpaidTotalPen));
+      }
+
       const [cYear, cMonth, cDay] = closeDate.split('-');
       const [sYear, sMonth, sDay] = startDate.split('-');
       const [dYear, dMonth, dDay] = dueDate.split('-');
@@ -1248,6 +1259,7 @@ export function computeCardBillingAmortization(params: {
     unpaidUsdByMonth,
     unpaidTotalPenByMonth,
     unpaidUsdInPenByMonth,
+    unpaidBilledTotalPenByMonth,
     billedPenByMonth,
     billedUsdByMonth,
     paidInAdvanceByMonth,
@@ -2816,6 +2828,8 @@ export function evaluateCardsLiquidityCoverage(params: {
   currentDebitBalanceToday: number;
   projectedDebitBalanceMonthEnd: number;
   salaries: { id: string; source: string; amount: number; payDay: number }[];
+  /** Sueldo total configurado por mes (YYYY-MM). Si un mes no está, se usa `salaries`. */
+  monthlySalaries?: Record<string, number>;
   otherIncomes?: OtherIncome[];
   allOtherIncomes?: OtherIncome[];
   paymentMethods?: PaymentMethod[];
@@ -2823,6 +2837,7 @@ export function evaluateCardsLiquidityCoverage(params: {
   receivables?: Receivable[];
   monthTransactions?: Transaction[];
   allTransactions?: Transaction[];
+  /** Fecha de HOY real (YYYY-MM-DD). La evaluación siempre parte de hoy, no del mes visible. */
   currentDateStr: string;
   currentYear: number;
   currentMonth: number;
@@ -2832,6 +2847,7 @@ export function evaluateCardsLiquidityCoverage(params: {
     currentDebitBalanceToday,
     projectedDebitBalanceMonthEnd,
     salaries,
+    monthlySalaries = {},
     otherIncomes = [],
     allOtherIncomes,
     paymentMethods = [],
@@ -2844,7 +2860,14 @@ export function evaluateCardsLiquidityCoverage(params: {
     currentMonth
   } = params;
 
-  const todayStr = currentDateStr || `${currentYear}-${currentMonth.toString().padStart(2, '0')}-01`;
+  const round2 = (n: number) => Math.round(n * 100) / 100;
+  const pad2 = (n: number) => n.toString().padStart(2, '0');
+  const shortDate = (iso: string) => {
+    const [, m, d] = iso.split('-');
+    return `${d}/${m}`;
+  };
+
+  const todayStr = currentDateStr || `${currentYear}-${pad2(currentMonth)}-01`;
   const [curY, curM, curD] = todayStr.split('-').map(Number);
 
   const effectiveOtherIncomes = allOtherIncomes && allOtherIncomes.length > 0 ? allOtherIncomes : otherIncomes;
@@ -2862,27 +2885,94 @@ export function evaluateCardsLiquidityCoverage(params: {
     return debitMethodIds.has(pmId);
   };
 
-  // 1. Sueldo principal y calendario de abono
+  // 1. Sueldo principal y calendario de abonos
   const primarySalary = salaries[0] || { amount: 2126.49, payDay: 30 };
-  const effectiveSalaryDay = getEffectiveDayOfMonth(curY, curM, primarySalary.payDay || 30);
+  const primaryPayDay = primarySalary.payDay || 30;
+  const effectiveSalaryDay = getEffectiveDayOfMonth(curY, curM, primaryPayDay);
   const totalSalaries = salaries.reduce((acc, s) => acc + (s.amount || 0), 0);
   const isSalaryCreditedToday = curD >= effectiveSalaryDay;
 
-  // Próximo sueldo esperado
-  let salaryYear = curY;
-  let salaryMonth = curM;
-  let salaryDay = effectiveSalaryDay;
-
-  if (isSalaryCreditedToday) {
-    salaryMonth += 1;
-    if (salaryMonth > 12) {
-      salaryMonth = 1;
-      salaryYear += 1;
+  /** Abonos de sueldo (fecha y monto) de un mes dado. */
+  const salaryCreditsForMonth = (y: number, m: number): { date: string; amount: number }[] => {
+    const key = `${y}-${pad2(m)}`;
+    if (Object.prototype.hasOwnProperty.call(monthlySalaries, key)) {
+      const day = getEffectiveDayOfMonth(y, m, primaryPayDay);
+      return [{ date: `${key}-${pad2(day)}`, amount: monthlySalaries[key] || 0 }];
     }
-    salaryDay = getEffectiveDayOfMonth(salaryYear, salaryMonth, primarySalary.payDay || 30);
-  }
+    return salaries.map(sal => {
+      const day = getEffectiveDayOfMonth(y, m, sal.payDay || 30);
+      return { date: `${key}-${pad2(day)}`, amount: sal.amount || 0 };
+    });
+  };
 
-  const upcomingSalaryDate = `${salaryYear}-${salaryMonth.toString().padStart(2, '0')}-${salaryDay.toString().padStart(2, '0')}`;
+  /** Primer sueldo con monto que entra estrictamente después de `dateStr` (busca hasta 3 meses). */
+  const firstSalaryAfter = (dateStr: string): string | null => {
+    let [y, m] = dateStr.split('-').map(Number);
+    for (let i = 0; i < 4; i++) {
+      const credits = salaryCreditsForMonth(y, m)
+        .filter(c => c.amount > 0.005 && c.date > dateStr)
+        .sort((a, b) => a.date.localeCompare(b.date));
+      if (credits.length > 0) return credits[0].date;
+      m++;
+      if (m > 12) { m = 1; y++; }
+    }
+    return null;
+  };
+
+  const upcomingSalaryDate = firstSalaryAfter(todayStr) || `${curY}-${pad2(curM)}-${pad2(effectiveSalaryDay)}`;
+
+  /** Entradas y salidas de la cuenta débito en el intervalo (from, to]. */
+  const periodFlows = (from: string, to: string) => {
+    let inflows = 0;
+    let outflows = 0;
+    let extraIncomes = 0;
+    if (to <= from) return { inflows, outflows, extraIncomes };
+
+    // A. Ingresos adicionales (bonos, freelance, CTS, etc.)
+    effectiveOtherIncomes.forEach(oi => {
+      const incDate = oi.receivedDate;
+      if (incDate && incDate > from && incDate <= to) {
+        inflows += oi.amount || 0;
+        extraIncomes += oi.amount || 0;
+      }
+    });
+
+    // B. Cobranzas que vencen en el intervalo
+    receivables.forEach(r => {
+      if (r.dueDate && r.dueDate > from && r.dueDate <= to && r.status !== 'paid') {
+        const rem = r.remainingAmount ?? 0;
+        inflows += r.currency === 'USD' ? rem * (r.exchangeRate || FALLBACK_USD_PEN_RATE) : rem;
+      }
+    });
+
+    // C. Sueldos de cada mes que cae en el intervalo
+    let [iterY, iterM] = from.split('-').map(Number);
+    const [endY, endM] = to.split('-').map(Number);
+    while (iterY < endY || (iterY === endY && iterM <= endM)) {
+      salaryCreditsForMonth(iterY, iterM).forEach(c => {
+        if (c.date > from && c.date <= to) inflows += c.amount;
+      });
+      iterM++;
+      if (iterM > 12) { iterM = 1; iterY++; }
+    }
+
+    // D. Deudas personales que vencen en el intervalo
+    payables.forEach(p => {
+      if (p.dueDate && p.dueDate > from && p.dueDate <= to && p.status !== 'PAID') {
+        const rem = p.remainingAmount ?? (p.totalAmount ?? p.originalAmount ?? 0);
+        outflows += p.currency === 'USD' ? rem * (p.exchangeRate || FALLBACK_USD_PEN_RATE) : rem;
+      }
+    });
+
+    // E. Gastos con débito o efectivo registrados en el intervalo
+    effectiveTransactions.forEach(t => {
+      if (isDebitExpense(t.paymentMethodId) && t.date > from && t.date <= to) {
+        outflows += t.isRefund ? -Math.abs(t.amountPen) : t.amountPen;
+      }
+    });
+
+    return { inflows, outflows, extraIncomes };
+  };
 
   // 2. Tarjetas ordenadas por fecha de vencimiento ascendente
   const sortedPlans = [...paymentPlans].sort((a, b) => {
@@ -2890,14 +2980,32 @@ export function evaluateCardsLiquidityCoverage(params: {
     const dueB = b.nextDueDate || '9999-12-31';
     return dueA.localeCompare(dueB);
   });
+  const plansWithDue = sortedPlans.filter(p => p.nextDueAmount > 0.005 && !!p.nextDueDate);
 
+  /** Saldo neto que tendrá la cuenta en `dateStr` (puede ser negativo): hoy + flujos − pagos de tarjeta hasta esa fecha. */
+  const netBalanceAt = (dateStr: string) => {
+    const f = periodFlows(todayStr, dateStr);
+    const cardsDue = plansWithDue
+      .filter(p => (p.nextDueDate as string) <= dateStr)
+      .reduce((acc, p) => acc + p.nextDueAmount, 0);
+    return round2(currentDebitBalanceToday + f.inflows - f.outflows - cardsDue);
+  };
+
+  // runningAvailable: lo disponible para el siguiente pago (nunca negativo, así cada
+  // tarjeta muestra solo lo que le falta a ella). netRunning: saldo real de la cuenta,
+  // que sí puede quedar en negativo y sirve para hallar el punto más bajo.
   let runningAvailable = currentDebitBalanceToday;
+  let netRunning = currentDebitBalanceToday;
   let lastEvaluatedDate = todayStr;
   let totalDueSoon = 0;
   let totalDueBeforeSalary = 0;
   let shortfallBeforeSalary = 0;
   let hasAnySalaryMismatch = false;
   let hasAnyDeficit = false;
+  let lowestBalance = currentDebitBalanceToday;
+  let lowestBalanceDate: string | null = null;
+  let deficitAfterSalaryAmount = 0;
+  const shortCards: { name: string; due: string }[] = [];
 
   const enrichedItems: CardPaymentPlanItem[] = [];
 
@@ -2909,7 +3017,7 @@ export function evaluateCardsLiquidityCoverage(params: {
         ...plan,
         liquidityCoverage: {
           status: 'PAID',
-          estimatedDebitAtDueDate: runningAvailable,
+          estimatedDebitAtDueDate: round2(runningAvailable),
           requiredAmount: 0,
           shortfallAmount: 0,
           salaryPayDay: effectiveSalaryDay,
@@ -2919,7 +3027,7 @@ export function evaluateCardsLiquidityCoverage(params: {
           projectedBalanceMonthEnd: projectedDebitBalanceMonthEnd,
           daysDiffSalaryVsDue: 0,
           headline: 'Al día',
-          message: 'Sin obligaciones pendientes en el período.'
+          message: 'No tienes pagos pendientes.'
         }
       });
       continue;
@@ -2929,125 +3037,67 @@ export function evaluateCardsLiquidityCoverage(params: {
     const dueAmt = plan.nextDueAmount;
     totalDueSoon += dueAmt;
 
-    // ¿El sueldo entra después del vencimiento?
+    // Sueldo que llega justo después de este vencimiento: es el que "salva" el desfase
+    const salaryAfterDue = firstSalaryAfter(dueDate);
     const salaryIsAfterDue = dueDate < upcomingSalaryDate;
-    if (salaryIsAfterDue) {
-      totalDueBeforeSalary += dueAmt;
-    }
+    if (salaryIsAfterDue) totalDueBeforeSalary += dueAmt;
 
+    const refSalaryDate = salaryAfterDue || upcomingSalaryDate;
     const dueTime = new Date(`${dueDate}T12:00:00`).getTime();
-    const salaryTime = new Date(`${upcomingSalaryDate}T12:00:00`).getTime();
+    const salaryTime = new Date(`${refSalaryDate}T12:00:00`).getTime();
     const daysDiffSalaryVsDue = Math.round((salaryTime - dueTime) / 86400000);
 
-    // Flujos entre lastEvaluatedDate y dueDate
-    let periodInflows = 0;
-    let periodOutflows = 0;
-    let periodExtraIncomesTotal = 0;
+    const flows = periodFlows(lastEvaluatedDate, dueDate);
+    const estimatedDebitAtDueDate = round2(runningAvailable + flows.inflows - flows.outflows);
 
-    // A. Ingresos adicionales genéricos en ese intervalo (cualquier concepto: bonos, freelance, CTS, etc.)
-    effectiveOtherIncomes.forEach(oi => {
-      const incDate = oi.receivedDate;
-      if (incDate && incDate > lastEvaluatedDate && incDate <= dueDate) {
-        const pen = oi.amount || 0;
-        periodInflows += pen;
-        periodExtraIncomesTotal += pen;
-      }
-    });
-
-    // B. Cobranzas que vencen en ese intervalo
-    receivables.forEach(r => {
-      if (r.dueDate && r.dueDate > lastEvaluatedDate && r.dueDate <= dueDate && r.status !== 'paid') {
-        const isUsd = r.currency === 'USD';
-        const rem = r.remainingAmount ?? 0;
-        const pen = isUsd ? rem * (r.exchangeRate || FALLBACK_USD_PEN_RATE) : rem;
-        periodInflows += pen;
-      }
-    });
-
-    // C. Salarios que ingresan en este intervalo evaluando cualquier mes entre las fechas
-    const [startYear, startMonth] = lastEvaluatedDate.split('-').map(Number);
-    const [endYear, endMonth] = dueDate.split('-').map(Number);
-    let iterY = startYear;
-    let iterM = startMonth;
-
-    while (iterY < endYear || (iterY === endYear && iterM <= endMonth)) {
-      for (const sal of salaries) {
-        const sDay = getEffectiveDayOfMonth(iterY, iterM, sal.payDay || 30);
-        const sDateStr = `${iterY}-${iterM.toString().padStart(2, '0')}-${sDay.toString().padStart(2, '0')}`;
-        if (sDateStr > lastEvaluatedDate && sDateStr <= dueDate) {
-          periodInflows += sal.amount || 0;
-        }
-      }
-      iterM++;
-      if (iterM > 12) {
-        iterM = 1;
-        iterY++;
-      }
+    netRunning = round2(netRunning + flows.inflows - flows.outflows - dueAmt);
+    if (netRunning < lowestBalance - 0.005) {
+      lowestBalance = netRunning;
+      lowestBalanceDate = dueDate;
     }
-
-    // D. Salidas por deudas personales en ese intervalo
-    payables.forEach(p => {
-      if (p.dueDate && p.dueDate > lastEvaluatedDate && p.dueDate <= dueDate && p.status !== 'PAID') {
-        const isUsd = p.currency === 'USD';
-        const rem = p.remainingAmount ?? (p.totalAmount ?? p.originalAmount ?? 0);
-        const pen = isUsd ? rem * (p.exchangeRate || FALLBACK_USD_PEN_RATE) : rem;
-        periodOutflows += pen;
-      }
-    });
-
-    // E. Gastos débito y efectivo registrados en ese intervalo (filtrado exacto por método de pago)
-    effectiveTransactions.forEach(t => {
-      if (isDebitExpense(t.paymentMethodId)) {
-        if (t.date > lastEvaluatedDate && t.date <= dueDate) {
-          periodOutflows += t.isRefund ? -Math.abs(t.amountPen) : t.amountPen;
-        }
-      }
-    });
-
-    const estimatedDebitAtDueDate = Math.round((runningAvailable + periodInflows - periodOutflows) * 100) / 100;
 
     let status: CardLiquidityStatus = 'COVERED';
     let shortfallAmount = 0;
-    let headline = 'Fondos suficientes';
+    let headline = 'Te alcanza';
     let message = '';
     let actionTip: string | undefined;
     let remainingAfterPayment: number | undefined;
 
     if (estimatedDebitAtDueDate >= dueAmt) {
-      status = 'COVERED';
-      shortfallAmount = 0;
-      headline = 'Fondos suficientes';
-      remainingAfterPayment = Math.max(0, Math.round((estimatedDebitAtDueDate - dueAmt) * 100) / 100);
+      remainingAfterPayment = Math.max(0, round2(estimatedDebitAtDueDate - dueAmt));
       runningAvailable = remainingAfterPayment;
-      message = `Saldo estimado: ${formatSoles(estimatedDebitAtDueDate)} · Remanente: ${formatSoles(remainingAfterPayment)}`;
+      message = `Después de pagarla te quedan ${formatSoles(remainingAfterPayment)}.`;
     } else {
-      shortfallAmount = Math.round((dueAmt - estimatedDebitAtDueDate) * 100) / 100;
+      shortfallAmount = round2(dueAmt - estimatedDebitAtDueDate);
       runningAvailable = 0;
+      shortCards.push({ name: plan.cardName, due: dueDate });
+      const availableLine = estimatedDebitAtDueDate > 0.005
+        ? `Ese día tendrás ${formatSoles(estimatedDebitAtDueDate)} en tu cuenta.`
+        : 'Ese día tu cuenta ya estará en cero.';
 
-      if (salaryIsAfterDue) {
+      // ¿El sueldo que llega después lo pone al día? Se mira el saldo real (con todos los
+      // pagos de tarjeta que vencen antes) justo el día de ese sueldo.
+      const balanceAfterSalary = salaryAfterDue ? netBalanceAt(salaryAfterDue) : null;
+
+      if (balanceAfterSalary !== null && balanceAfterSalary >= 0) {
+        status = 'SALARY_MISMATCH';
+        hasAnySalaryMismatch = true;
         shortfallBeforeSalary += shortfallAmount;
-
-        const canCoverWithSalary = projectedDebitBalanceMonthEnd >= 0 || (estimatedDebitAtDueDate + totalSalaries >= dueAmt);
-
-        if (canCoverWithSalary) {
-          status = 'SALARY_MISMATCH';
-          hasAnySalaryMismatch = true;
-          headline = 'Desfase pre-nómina';
-          message = `Disponible al vencimiento: ${formatSoles(estimatedDebitAtDueDate)} · Brecha: -${formatSoles(shortfallAmount)}`;
-          actionTip = `Regularizado con el abono de nómina del ${formatDisplayDate(upcomingSalaryDate)}.`;
-        } else {
-          status = 'DEFICIT';
-          hasAnyDeficit = true;
-          headline = 'Déficit proyectado';
-          message = `Compromiso supera la liquidez del ciclo por -${formatSoles(shortfallAmount)}`;
-          actionTip = 'Requiere provisión de fondos para evitar intereses moratorios.';
-        }
+        headline = 'Antes de tu sueldo';
+        message = availableLine;
+        actionTip = `Con tu sueldo del ${shortDate(salaryAfterDue as string)} te alcanza, pero llega después de esta fecha.`;
       } else {
         status = 'DEFICIT';
         hasAnyDeficit = true;
-        headline = 'Déficit proyectado';
-        message = `Compromiso supera la liquidez del ciclo por -${formatSoles(shortfallAmount)}`;
-        actionTip = 'Requiere provisión de fondos para evitar intereses moratorios.';
+        headline = 'No te alcanza';
+        message = availableLine;
+        if (salaryAfterDue && balanceAfterSalary !== null) {
+          actionTip = `Aun con tu sueldo del ${shortDate(salaryAfterDue)} no llegas a cubrirlo.`;
+          deficitAfterSalaryAmount = Math.max(deficitAfterSalaryAmount, round2(-balanceAfterSalary));
+        } else {
+          actionTip = 'No tienes ingresos registrados que cubran este pago.';
+          deficitAfterSalaryAmount = Math.max(deficitAfterSalaryAmount, round2(-netRunning));
+        }
       }
     }
 
@@ -3061,7 +3111,7 @@ export function evaluateCardsLiquidityCoverage(params: {
         requiredAmount: dueAmt,
         shortfallAmount,
         salaryPayDay: effectiveSalaryDay,
-        salaryDate: upcomingSalaryDate,
+        salaryDate: refSalaryDate,
         salaryIsAfterDue,
         salaryAmount: totalSalaries,
         projectedBalanceMonthEnd: projectedDebitBalanceMonthEnd,
@@ -3070,27 +3120,36 @@ export function evaluateCardsLiquidityCoverage(params: {
         message,
         actionTip,
         remainingAfterPayment,
-        includedExtraIncomes: periodExtraIncomesTotal > 0.005 ? Math.round(periodExtraIncomesTotal * 100) / 100 : undefined
+        includedExtraIncomes: flows.extraIncomes > 0.005 ? round2(flows.extraIncomes) : undefined
       }
     });
   }
 
-  // Resumen global con tono ejecutivo fintech
-  let summaryMessage = '';
-  let recommendedAction: string | undefined;
-
+  const gapSalaryDate = lowestBalanceDate && lowestBalance < 0 ? firstSalaryAfter(lowestBalanceDate) : null;
+  // Tarjetas que no alcanzan y vencen antes de ese sueldo (o todas, si no hay sueldo a la vista)
+  const gapCardNames = shortCards
+    .filter(c => !gapSalaryDate || c.due < gapSalaryDate)
+    .map(c => c.name);
   const allCovered = !hasAnySalaryMismatch && !hasAnyDeficit && totalDueSoon > 0;
 
+  // Resumen en lenguaje simple (sin jerga bancaria)
+  let summaryMessage = '';
+  let recommendedAction: string | undefined;
+  const cardsLabel = gapCardNames.length > 1
+    ? `${gapCardNames.slice(0, -1).join(', ')} y ${gapCardNames[gapCardNames.length - 1]}`
+    : (gapCardNames[0] || 'tus tarjetas');
+
   if (totalDueSoon <= 0.005) {
-    summaryMessage = 'Sin obligaciones de tarjeta pendientes en el período.';
-  } else if (hasAnySalaryMismatch) {
-    summaryMessage = `Compromisos pre-nómina: ${formatSoles(totalDueBeforeSalary)} · Brecha temporal: -${formatSoles(shortfallBeforeSalary)}.`;
-    recommendedAction = `Regularizado con el abono de nómina (día ${effectiveSalaryDay}).`;
+    summaryMessage = 'No tienes pagos de tarjeta pendientes.';
   } else if (hasAnyDeficit) {
-    summaryMessage = `Obligaciones del ciclo (${formatSoles(totalDueSoon)}) exceden liquidez proyectada.`;
-    recommendedAction = 'Se requiere provisión adicional de fondos.';
+    summaryMessage = gapSalaryDate
+      ? `Aun con tu sueldo del ${shortDate(gapSalaryDate)} te faltarán ${formatSoles(deficitAfterSalaryAmount)} para pagar ${cardsLabel}.`
+      : `Te faltarán ${formatSoles(deficitAfterSalaryAmount)} para pagar ${cardsLabel}.`;
+  } else if (hasAnySalaryMismatch && gapSalaryDate) {
+    summaryMessage = `Antes de tu sueldo del ${shortDate(gapSalaryDate)} te faltarán ${formatSoles(-lowestBalance)} para pagar ${cardsLabel}.`;
+    recommendedAction = `Con tu sueldo del ${shortDate(gapSalaryDate)} te vuelve a alcanzar.`;
   } else if (allCovered) {
-    summaryMessage = `Obligaciones del ciclo (${formatSoles(totalDueSoon)}) cubiertas con liquidez proyectada.`;
+    summaryMessage = `Te alcanza para tus próximos pagos de tarjeta (${formatSoles(totalDueSoon)}).`;
   }
 
   return {
@@ -3098,15 +3157,19 @@ export function evaluateCardsLiquidityCoverage(params: {
     hasAnySalaryMismatch,
     hasAnyDeficit,
     allCovered,
-    totalDueSoon: Math.round(totalDueSoon * 100) / 100,
-    totalDueBeforeSalary: Math.round(totalDueBeforeSalary * 100) / 100,
-    currentAvailableToday: Math.round(currentDebitBalanceToday * 100) / 100,
-    shortfallBeforeSalary: Math.round(shortfallBeforeSalary * 100) / 100,
+    totalDueSoon: round2(totalDueSoon),
+    totalDueBeforeSalary: round2(totalDueBeforeSalary),
+    currentAvailableToday: round2(currentDebitBalanceToday),
+    shortfallBeforeSalary: round2(shortfallBeforeSalary),
     primarySalaryPayDay: effectiveSalaryDay,
     primarySalaryAmount: totalSalaries,
     isSalaryCreditedToday,
     summaryMessage,
-    recommendedAction
+    recommendedAction,
+    lowestBalance: round2(lowestBalance),
+    lowestBalanceDate,
+    gapSalaryDate,
+    gapCardNames,
+    deficitAfterSalaryAmount: round2(deficitAfterSalaryAmount)
   };
 }
-

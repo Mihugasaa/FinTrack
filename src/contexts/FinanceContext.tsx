@@ -1259,6 +1259,10 @@ function useFinanceController() {
   }, [monthKey, monthlySalaries, monthlySalaryConfigs, salaries, setSalaries]);
 
   const primaryPayDay = salaries[0]?.payDay ?? 30;
+  // Hoy real (independiente del mes que se esté viendo): los pagos de tarjeta y el
+  // faltante antes del sueldo se evalúan siempre desde aquí.
+  const realTodayStr = `${now.getFullYear()}-${(now.getMonth() + 1).toString().padStart(2, '0')}-${now.getDate().toString().padStart(2, '0')}`;
+  const realTodayKey = realTodayStr.slice(0, 7);
   const debitChain = useMemo(() => computeMonthlyDebitChain({
     overrides: initialDebitBalances,
     transactions,
@@ -1270,8 +1274,8 @@ function useFinanceController() {
     monthlySalaries,
     currentSalaryTotal: totalSalaryAmount,
     primaryPayDay,
-    extraKeys: [monthKey]
-  }), [initialDebitBalances, transactions, extraIncomes, cardPayments, receivables, payables, paymentMethods, monthlySalaries, totalSalaryAmount, primaryPayDay, monthKey]);
+    extraKeys: [monthKey, realTodayKey]
+  }), [initialDebitBalances, transactions, extraIncomes, cardPayments, receivables, payables, paymentMethods, monthlySalaries, totalSalaryAmount, primaryPayDay, monthKey, realTodayKey]);
 
   // Saldo inicial efectivo del mes visible: override explícito → arrastre → 0.
   const initialDebitForMonth = (monthKey in initialDebitBalances)
@@ -1379,6 +1383,8 @@ function useFinanceController() {
     const unpaidCardBillsPenOnly = isPastMonth ? 0 : (cardAmortization.unpaidPenByMonth.get(monthKey) || 0);
     const unpaidCardBillsUsdOnly = isPastMonth ? 0 : (cardAmortization.unpaidUsdByMonth.get(monthKey) || 0);
     const unpaidCardBillsUsdInPen = isPastMonth ? 0 : (cardAmortization.unpaidUsdInPenByMonth?.get(monthKey) || 0);
+    // Parte de lo que vence este mes que ya está en un estado de cuenta cerrado
+    const unpaidCardBillsBilled = isPastMonth ? 0 : Math.min(unpaidCardBillsDueThisMonth, cardAmortization.unpaidBilledTotalPenByMonth?.get(monthKey) || 0);
     const cardPaidInAdvanceThisMonth = cardAmortization.paidInAdvanceByMonth.get(monthKey) || 0;
 
     // El saldo PROYECTADO a fin de mes se toma del CIERRE de la cadena de arrastre
@@ -1401,9 +1407,44 @@ function useFinanceController() {
       unpaidCardBillsPenOnly: Math.round(unpaidCardBillsPenOnly * 100) / 100,
       unpaidCardBillsUsdOnly: Math.round(unpaidCardBillsUsdOnly * 100) / 100,
       unpaidCardBillsUsdInPen: Math.round(unpaidCardBillsUsdInPen * 100) / 100,
+      unpaidCardBillsBilled: Math.round(unpaidCardBillsBilled * 100) / 100,
       cardPaidInAdvanceThisMonth: Math.round(cardPaidInAdvanceThisMonth * 100) / 100
     };
   }, [initialDebitForMonth, salaries, currentOtherIncomes, monthReceivables, currentMonthTransactions, transactions, paymentMethods, cardPayments, monthKey, currentDateStr, payables, isPastMonth, debitChain, cardAmortization]);
+
+  // Saldo débito de HOY real. Si el mes visible es el actual coincide con debitStats;
+  // si se está viendo otro mes, se recalcula para el mes en curso con la misma fórmula,
+  // así el aviso de pagos de tarjeta no cambia según el mes que tengas abierto.
+  const realTodayDebitBalance = useMemo(() => {
+    if (isCurrentActiveMonth) return debitStats.currentDebitBalanceToday;
+    const debitMethodIds = paymentMethods.filter(p => p.type === 'debit' || p.type === 'cash').map(p => p.id);
+    const monthCardPayments = cardPayments
+      .filter(p => p.paymentDate.startsWith(realTodayKey) && p.sourceType !== 'MERCHANT_REFUND' && p.sourceType !== 'BANK_CREDIT' && p.sourceType !== 'USD_SAVINGS_ACCOUNT');
+    const sumCardPayments = (list: CardPayment[]) => list.reduce((acc, curr) => {
+      const nominalAmt = curr.originalAmount !== undefined ? curr.originalAmount : curr.amountPaid;
+      const penAmt = curr.amountPen !== undefined
+        ? curr.amountPen
+        : (curr.currency === 'USD' && curr.exchangeRate ? Math.round(nominalAmt * curr.exchangeRate * 100) / 100 : curr.amountPaid);
+      return acc + penAmt + (curr.itfAmount || 0);
+    }, 0);
+    const initial = (realTodayKey in initialDebitBalances)
+      ? initialDebitBalances[realTodayKey]
+      : (debitChain[realTodayKey]?.initial ?? 0);
+    const salaryAmt = Object.prototype.hasOwnProperty.call(monthlySalaries, realTodayKey) ? monthlySalaries[realTodayKey] : totalSalaryAmount;
+    const res = calculateCurrentDebitBalance(
+      initial,
+      [{ id: 'real-today-salary', source: 'salary', amount: salaryAmt, payDay: primaryPayDay }],
+      extraIncomes[realTodayKey] || [],
+      receivables.filter(r => getReceivableCollectionEntries(r).some(e => e.date.startsWith(realTodayKey))),
+      transactions.filter(t => (t.date || '').startsWith(realTodayKey)),
+      debitMethodIds,
+      sumCardPayments(monthCardPayments),
+      realTodayStr,
+      payables,
+      sumCardPayments(monthCardPayments.filter(p => p.paymentDate <= realTodayStr))
+    );
+    return res.currentDebitBalanceToday;
+  }, [isCurrentActiveMonth, debitStats.currentDebitBalanceToday, paymentMethods, cardPayments, realTodayKey, realTodayStr, initialDebitBalances, debitChain, monthlySalaries, totalSalaryAmount, primaryPayDay, extraIncomes, receivables, transactions, payables]);
 
   // Saldo de cierre del mes anterior, tomado de la cadena de saldos (mismo cálculo
   // que alimenta el arrastre automático). Sirve al modal "Ajustar Saldo" como
@@ -1507,21 +1548,6 @@ function useFinanceController() {
     );
   }, [paymentMethods, currentMonthTransactions, transactions, cardPayments, currentYear, currentMonth]);
 
-  // Asesor de tarjeta: qué tarjeta conviene usar HOY para maximizar días sin
-  // intereses, penalizando las de utilización alta (cuida el historial crediticio).
-  // Usa la fecha real de hoy (la recomendación es para hoy, no para el mes visible).
-  const cardAdvisor = useMemo(() => {
-    const utilizationByCard: Record<string, number> = {};
-    cardDebtSummary.forEach(c => {
-      const pm = paymentMethods.find(p => p.id === c.paymentMethodId);
-      const limit = pm?.creditLimit || 0;
-      utilizationByCard[c.paymentMethodId] = limit > 0 && !c.hasPositiveBalance
-        ? Math.min(100, (c.totalAccumulatedDebt / limit) * 100)
-        : 0;
-    });
-    return getBestCardRecommendation(paymentMethods, new Date(), utilizationByCard);
-  }, [paymentMethods, cardDebtSummary]);
-
   // Plan de pagos de tarjeta FORWARD-LOOKING (sincronizado con cardAmortization):
   // Para cada tarjeta calcula su PRÓXIMO pago real utilizando los ciclos pendientes netos
   // ya computados por el motor de amortización (respetando imputaciones targetMonth y
@@ -1554,6 +1580,7 @@ function useFinanceController() {
       let nextDuePen = 0;
       let nextDueUsd = 0;
       let isOverdue = false;
+      let nextDueIsBilled = false;
 
       if (nextCycle) {
         nextDueDate = nextCycle.dueDate;
@@ -1562,6 +1589,7 @@ function useFinanceController() {
         const cycleUsdPen = nextCycle.unpaidUsdInPen !== undefined ? nextCycle.unpaidUsdInPen : (nextCycle.unpaidUsd * usdRate);
         nextDueAmount = Math.round((nextCycle.unpaidPen + cycleUsdPen) * 100) / 100;
         isOverdue = nextDueDate < todayStr;
+        nextDueIsBilled = !!nextCycle.isClosed;
       } else if (totalUnpaid > 0.005) {
         // Deuda inicial sin transacciones de ciclo asociadas
         nextDueDate = todayStr;
@@ -1569,6 +1597,7 @@ function useFinanceController() {
         nextDuePen = summary?.totalAccumulatedDebtPen ?? totalUnpaid;
         nextDueUsd = summary?.totalAccumulatedDebtUsd ?? 0;
         isOverdue = false;
+        nextDueIsBilled = true;
       }
 
       // Próxima fecha de CORTE (distinta al vencimiento). El buró reporta tu saldo el
@@ -1612,7 +1641,8 @@ function useFinanceController() {
         nextDueUsd,
         isOverdue,
         nextCloseDate,
-        scorePayByDate
+        scorePayByDate,
+        nextDueIsBilled
       };
     });
   }, [paymentMethods, cardDebtSummary, cardAmortization, transactions]);
@@ -1622,9 +1652,10 @@ function useFinanceController() {
     const allOtherIncomes = Object.values(extraIncomes).flat();
     return evaluateCardsLiquidityCoverage({
       paymentPlans: rawCardPaymentPlan,
-      currentDebitBalanceToday: debitStats.currentDebitBalanceToday,
+      currentDebitBalanceToday: realTodayDebitBalance,
       projectedDebitBalanceMonthEnd: debitStats.projectedDebitBalanceMonthEnd,
       salaries,
+      monthlySalaries,
       otherIncomes: currentOtherIncomes,
       allOtherIncomes,
       paymentMethods,
@@ -1632,13 +1663,14 @@ function useFinanceController() {
       receivables,
       monthTransactions: currentMonthTransactions,
       allTransactions: transactions,
-      currentDateStr,
-      currentYear,
-      currentMonth
+      currentDateStr: realTodayStr,
+      currentYear: now.getFullYear(),
+      currentMonth: now.getMonth() + 1
     });
   }, [
     rawCardPaymentPlan,
-    debitStats.currentDebitBalanceToday,
+    realTodayDebitBalance,
+    monthlySalaries,
     debitStats.projectedDebitBalanceMonthEnd,
     salaries,
     currentOtherIncomes,
@@ -1648,10 +1680,26 @@ function useFinanceController() {
     receivables,
     currentMonthTransactions,
     transactions,
-    currentDateStr,
-    currentYear,
-    currentMonth
+    realTodayStr
   ]);
+
+  // Asesor de tarjeta: qué tarjeta conviene usar HOY para maximizar días sin
+  // intereses, penalizando las de utilización alta (cuida el historial crediticio).
+  // Usa la fecha real de hoy (la recomendación es para hoy, no para el mes visible).
+  // Si se prevé un faltante antes del sueldo, evita las tarjetas que lo agrandarían.
+  const cardAdvisor = useMemo(() => {
+    const utilizationByCard: Record<string, number> = {};
+    cardDebtSummary.forEach(c => {
+      const pm = paymentMethods.find(p => p.id === c.paymentMethodId);
+      const limit = pm?.creditLimit || 0;
+      utilizationByCard[c.paymentMethodId] = limit > 0 && !c.hasPositiveBalance
+        ? Math.min(100, (c.totalAccumulatedDebt / limit) * 100)
+        : 0;
+    });
+    return getBestCardRecommendation(paymentMethods, new Date(), utilizationByCard, {
+      gapEndDate: cardsLiquidityAssessment.gapSalaryDate
+    });
+  }, [paymentMethods, cardDebtSummary, cardsLiquidityAssessment.gapSalaryDate]);
 
   const cardPaymentPlan: CardPaymentPlanItem[] = useMemo(() => {
     return cardsLiquidityAssessment.items;

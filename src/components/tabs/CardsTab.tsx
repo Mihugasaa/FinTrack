@@ -866,36 +866,33 @@ export const CardsTab: React.FC = () => {
               </span>
             </div>
 
-            {/* Control de flujo y sincronización de haberes */}
-            {cardsLiquidityAssessment.hasAnySalaryMismatch && (
+            {/* Aviso de pagos que no alcanzan (antes del sueldo o del todo) */}
+            {(cardsLiquidityAssessment.hasAnySalaryMismatch || cardsLiquidityAssessment.hasAnyDeficit) && cardsLiquidityAssessment.summaryMessage && (
               <div
                 style={{
                   marginBottom: '16px',
                   padding: '12px 16px',
                   background: 'var(--bg-subtle)',
-                  border: '1px solid rgba(234, 179, 8, 0.35)',
-                  borderLeft: '4px solid var(--accent-warning)',
+                  border: `1px solid ${cardsLiquidityAssessment.hasAnyDeficit ? 'rgba(239, 68, 68, 0.35)' : 'rgba(234, 179, 8, 0.35)'}`,
+                  borderLeft: `4px solid ${cardsLiquidityAssessment.hasAnyDeficit ? 'var(--accent-danger)' : 'var(--accent-warning)'}`,
                   borderRadius: '10px',
                   fontSize: '0.8rem',
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: '8px'
+                  gap: '6px'
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-                  <span style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>
-                    Control de Pagos del Mes
-                  </span>
-                  <span className="badge badge-warning" style={{ fontSize: '0.7rem' }}>
-                    Desfase pre-nómina
-                  </span>
-                </div>
+                <span style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-primary)' }}>
+                  Tus pagos de tarjeta
+                </span>
                 <div style={{ color: 'var(--text-secondary)', lineHeight: 1.45, fontSize: '0.82rem' }}>
-                  Compromisos antes de nómina: <strong className="tabular-nums text-danger">{formatSoles(cardsLiquidityAssessment.totalDueBeforeSalary)}</strong> · Saldo disponible hoy: <span className="tabular-nums">{formatSoles(cardsLiquidityAssessment.currentAvailableToday)}</span> · Brecha temporal: <strong className="tabular-nums text-danger">-{formatSoles(cardsLiquidityAssessment.shortfallBeforeSalary)}</strong>.
+                  {cardsLiquidityAssessment.summaryMessage}
                 </div>
-                <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', borderTop: '1px dashed var(--border-subtle)', paddingTop: '6px' }}>
-                  Liquidez cubierta al cierre del ciclo tras el abono de nómina (día {cardsLiquidityAssessment.primarySalaryPayDay}).
-                </div>
+                {cardsLiquidityAssessment.recommendedAction && (
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>
+                    {cardsLiquidityAssessment.recommendedAction}
+                  </div>
+                )}
               </div>
             )}
 
@@ -931,13 +928,14 @@ export const CardsTab: React.FC = () => {
                   const countdownColor = overdue ? 'var(--accent-danger)' : r.days != null && r.days <= 3 ? 'var(--accent-warning)' : 'var(--accent-info)';
                   const coverage = plan.liquidityCoverage;
                   const isMismatch = coverage?.status === 'SALARY_MISMATCH';
+                  const isShortDeficit = coverage?.status === 'DEFICIT';
 
                   const statusBadge = !r.hasDue
                     ? { cls: 'badge-success', txt: 'Al día' }
-                    : isMismatch
-                    ? { cls: 'badge-warning', txt: `Pre-sueldo (-${formatSoles(coverage?.shortfallAmount || 0)})` }
                     : overdue
                     ? { cls: 'badge-danger', txt: 'Vencido' }
+                    : isMismatch || isShortDeficit
+                    ? { cls: isShortDeficit ? 'badge-danger' : 'badge-warning', txt: `Faltan ${formatSoles(coverage?.shortfallAmount || 0)}` }
                     : { cls: 'badge-warning', txt: 'Por pagar' };
 
                   return r.hasDue ? (
@@ -1064,14 +1062,12 @@ export const CardsTab: React.FC = () => {
                               <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                                 <AlertTriangle size={15} style={{ color: isMismatch ? 'var(--accent-warning)' : 'var(--accent-danger)', flexShrink: 0 }} />
                                 <strong style={{ color: isMismatch ? 'var(--accent-warning)' : 'var(--accent-danger)' }}>
-                                  {coverage.headline || (isMismatch ? 'Desfase Pre-Sueldo' : 'Déficit de Ciclo')}
+                                  {coverage.headline || (isMismatch ? 'Antes de tu sueldo' : 'No te alcanza')}
                                 </strong>
                               </div>
-                              {isMismatch && (
-                                <span className="tabular-nums text-danger" style={{ fontWeight: 700, fontSize: '0.74rem' }}>
-                                  Brecha: -{formatSoles(coverage.shortfallAmount)}
-                                </span>
-                              )}
+                              <span className="tabular-nums" style={{ fontWeight: 700, fontSize: '0.74rem', color: isMismatch ? 'var(--accent-warning)' : 'var(--accent-danger)' }}>
+                                Faltan {formatSoles(coverage.shortfallAmount)}
+                              </span>
                             </div>
                             <div style={{ color: 'var(--text-secondary)', lineHeight: 1.4, marginTop: '2px', fontSize: '0.78rem' }}>
                               {coverage.message}

@@ -421,11 +421,19 @@ export const OverviewTab: React.FC = () => {
               const cardsLabel = names.length > 1 ? `${names.slice(0, -1).join(', ')} y ${names[names.length - 1]}` : names[0];
               const isRed = a.hasAnyDeficit;
               const amount = isRed ? a.deficitAfterSalaryAmount : Math.abs(a.lowestBalance);
+              // Si el faltante cae en otro mes que el que se está viendo, se nombra el mes
+              // para que no se lea como un problema del mes visible.
+              const gapMonth = Number(a.lowestBalanceDate.slice(5, 7));
+              const isOtherMonth = a.lowestBalanceDate.slice(0, 7) !== viewedMonthStart.slice(0, 7);
+              const lead = isRed
+                ? (salaryLabel ? `aun con tu sueldo del ${salaryLabel} te faltarán ` : 'te faltarán ')
+                : `antes de tu sueldo del ${salaryLabel} te faltarán `;
+              const sentenceStart = isOtherMonth
+                ? `En ${(monthNames[gapMonth] || '').toLowerCase()}, ${lead}`
+                : lead.charAt(0).toUpperCase() + lead.slice(1);
               return (
                 <p style={{ margin: '6px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
-                  {isRed
-                    ? (salaryLabel ? `Aun con tu sueldo del ${salaryLabel} te faltarán ` : 'Te faltarán ')
-                    : `Antes de tu sueldo del ${salaryLabel} te faltarán `}
+                  {sentenceStart}
                   <strong className="tabular-nums" style={{ color: isRed ? 'var(--accent-danger)' : 'var(--accent-warning)' }}>
                     {formatSoles(amount)}
                   </strong>

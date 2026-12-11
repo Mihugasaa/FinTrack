@@ -211,6 +211,7 @@ export interface CardAmortizationSchedule {
   unpaidUsdByMonth: Map<string, number>;
   unpaidTotalPenByMonth: Map<string, number>;
   unpaidUsdInPenByMonth: Map<string, number>;
+  unpaidBilledTotalPenByMonth?: Map<string, number>; // impago ya facturado (ciclo cerrado), por mes de vencimiento
   billedPenByMonth: Map<string, number>;
   billedUsdByMonth: Map<string, number>;
   paidInAdvanceByMonth: Map<string, number>;
@@ -396,6 +397,7 @@ export interface CardPaymentPlanItem {
   isOverdue: boolean;
   nextCloseDate: string | null;
   scorePayByDate: string | null;
+  nextDueIsBilled?: boolean;        // true si el próximo pago ya está en un estado de cuenta cerrado
   liquidityCoverage?: CardLiquidityCoverage;
 }
 
@@ -413,6 +415,11 @@ export interface CardsGlobalLiquidityAssessment {
   isSalaryCreditedToday: boolean;
   summaryMessage: string;
   recommendedAction?: string;
+  lowestBalance: number;              // Saldo más bajo que tendrá tu cuenta tras los próximos pagos de tarjeta
+  lowestBalanceDate: string | null;   // Fecha (YYYY-MM-DD) en que se alcanza ese saldo
+  gapSalaryDate: string | null;       // Primer sueldo que entra después de ese punto
+  gapCardNames: string[];             // Tarjetas cuyo pago cae antes de ese sueldo y no alcanza
+  deficitAfterSalaryAmount: number;   // Lo que aún faltaría después de ese sueldo (0 si el sueldo lo cubre)
 }
 
 export type PrepaymentMode = 'REDUCE_TERM' | 'REDUCE_AMOUNT';

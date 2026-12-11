@@ -16,7 +16,6 @@ import {
   Sparkles,
   ChevronLeft,
   ChevronRight,
-  CheckCircle2,
   Clock
 } from 'lucide-react';
 import { useFinance } from '@/contexts/FinanceContext';
@@ -29,6 +28,7 @@ interface DueCardItem {
     cardColor: string;
     nextDueAmount: number;
     nextDueDate: string | null;
+    nextDueIsBilled?: boolean;
     liquidityCoverage?: {
       status: string;
       message?: string;
@@ -134,17 +134,6 @@ const CardDuesSection: React.FC<CardDuesSectionProps> = ({
 
               {coverage && coverage.status !== 'PAID' && (
                 <div className="card-due-badge-wrap">
-                  {isMismatch && (
-                    <span
-                      className="badge badge-warning"
-                      style={{ fontSize: '0.67rem', padding: '2px 6px', display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
-                      title={coverage.message}
-                    >
-                      <span>Pre-sueldo</span>
-                      <span style={{ opacity: 0.6 }}>•</span>
-                      <span className="tabular-nums">Faltan {formatSoles(coverage.shortfallAmount || 0)}</span>
-                    </span>
-                  )}
                   {isCovered && (
                     <span
                       className="badge badge-success"
@@ -154,15 +143,18 @@ const CardDuesSection: React.FC<CardDuesSectionProps> = ({
                       Cubierto
                     </span>
                   )}
-                  {isDeficit && (
+                  {(isMismatch || isDeficit) && (
                     <span
-                      className="badge badge-danger"
-                      style={{ fontSize: '0.67rem', padding: '2px 6px', display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}
+                      className={`badge ${isDeficit ? 'badge-danger' : 'badge-warning'} tabular-nums`}
+                      style={{ fontSize: '0.67rem', padding: '2px 6px', display: 'inline-flex', alignItems: 'center', whiteSpace: 'nowrap' }}
                       title={coverage.message}
                     >
-                      <span>Déficit de ciclo</span>
-                      <span style={{ opacity: 0.6 }}>•</span>
-                      <span className="tabular-nums">-{formatSoles(coverage.shortfallAmount || 0)}</span>
+                      Faltan {formatSoles(coverage.shortfallAmount || 0)}
+                    </span>
+                  )}
+                  {d.p.nextDueIsBilled !== undefined && (
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                      {d.p.nextDueIsBilled ? 'Facturado' : 'Por facturar'}
                     </span>
                   )}
                 </div>
@@ -416,6 +408,39 @@ export const OverviewTab: React.FC = () => {
                 </span>
               </div>
             </div>
+            {(() => {
+              // Faltante antes del sueldo: el saldo baja de cero entre dos fechas aunque el
+              // mes cierre en positivo. Se muestra mientras ese punto caiga en el mes visible
+              // o después (no en meses ya pasados).
+              const a = cardsLiquidityAssessment;
+              if (isPastMonth || a.lowestBalance >= -0.005 || !a.lowestBalanceDate) return null;
+              const viewedMonthStart = `${currentYear}-${currentMonth.toString().padStart(2, '0')}-01`;
+              if (a.lowestBalanceDate < viewedMonthStart) return null;
+              const salaryLabel = a.gapSalaryDate ? a.gapSalaryDate.slice(8, 10) + '/' + a.gapSalaryDate.slice(5, 7) : null;
+              const names = a.gapCardNames;
+              const cardsLabel = names.length > 1 ? `${names.slice(0, -1).join(', ')} y ${names[names.length - 1]}` : names[0];
+              const isRed = a.hasAnyDeficit;
+              const amount = isRed ? a.deficitAfterSalaryAmount : Math.abs(a.lowestBalance);
+              // Si el faltante cae en otro mes que el que se está viendo, se nombra el mes
+              // para que no se lea como un problema del mes visible.
+              const gapMonth = Number(a.lowestBalanceDate.slice(5, 7));
+              const isOtherMonth = a.lowestBalanceDate.slice(0, 7) !== viewedMonthStart.slice(0, 7);
+              const lead = isRed
+                ? (salaryLabel ? `aun con tu sueldo del ${salaryLabel} te faltarán ` : 'te faltarán ')
+                : `antes de tu sueldo del ${salaryLabel} te faltarán `;
+              const sentenceStart = isOtherMonth
+                ? `En ${(monthNames[gapMonth] || '').toLowerCase()}, ${lead}`
+                : lead.charAt(0).toUpperCase() + lead.slice(1);
+              return (
+                <p style={{ margin: '6px 0 0', fontSize: '0.8rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+                  {sentenceStart}
+                  <strong className="tabular-nums" style={{ color: isRed ? 'var(--accent-danger)' : 'var(--accent-warning)' }}>
+                    {formatSoles(amount)}
+                  </strong>
+                  {cardsLabel ? ` para pagar ${cardsLabel}.` : '.'}
+                </p>
+              );
+            })()}
           </div>
         </div>
 
@@ -510,6 +535,11 @@ export const OverviewTab: React.FC = () => {
                       {debitStats.unpaidCardBillsUsdOnly > 0 && (
                         <span className="zen-flow-usd-note tabular-nums"> (${debitStats.unpaidCardBillsUsdOnly.toFixed(2)} USD)</span>
                       )}
+                    </span>
+                  )}
+                  {debitStats.unpaidCardBillsBilled > 0.005 && debitStats.unpaidCardBillsDueThisMonth - debitStats.unpaidCardBillsBilled > 0.005 && (
+                    <span className="tabular-nums">
+                      {formatSoles(debitStats.unpaidCardBillsBilled)} facturado · {formatSoles(debitStats.unpaidCardBillsDueThisMonth - debitStats.unpaidCardBillsBilled)} por facturar
                     </span>
                   )}
                   {debitStats.cardPaidInAdvanceThisMonth > 0 && debitStats.unpaidCardBillsDueThisMonth <= 0 && (
@@ -1248,62 +1278,6 @@ export const OverviewTab: React.FC = () => {
               <p className="card-item-subtitle" style={{ margin: 0, fontSize: '0.835rem', color: 'var(--text-secondary)', lineHeight: 1.45 }}>
                 {cardAdvisor.reason}
               </p>
-              {/* Control de Cobertura de Vencimientos - Estilo Zen sin anidación */}
-              {(() => {
-                if (cardsLiquidityAssessment.totalDueSoon < 0.01) return null;
-                const { hasAnySalaryMismatch, hasAnyDeficit, primarySalaryPayDay } = cardsLiquidityAssessment;
-
-                if (hasAnySalaryMismatch) {
-                  return (
-                    <div className="advisor-mismatch-banner">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
-                        <span style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--accent-warning)' }}>
-                          Desfase Pre-Nómina
-                        </span>
-                        <span className="badge badge-warning" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
-                          Atención
-                        </span>
-                      </div>
-                      <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45, margin: 0 }}>
-                        Compromisos antes de nómina (día {primarySalaryPayDay}): <strong>{formatSoles(cardsLiquidityAssessment.totalDueBeforeSalary)}</strong> · Saldo disponible: {formatSoles(cardsLiquidityAssessment.currentAvailableToday)} · Brecha: <strong className="text-danger">-{formatSoles(cardsLiquidityAssessment.shortfallBeforeSalary)}</strong>.
-                      </p>
-                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                        Cierre solvente tras abono de nómina ({formatSoles(debitStats.projectedDebitBalanceMonthEnd)}).
-                      </div>
-                    </div>
-                  );
-                }
-
-                if (hasAnyDeficit) {
-                  return (
-                    <div className="advisor-deficit-banner">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
-                        <span style={{ fontSize: '0.74rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.04em', color: 'var(--accent-danger)' }}>
-                          Déficit Proyectado
-                        </span>
-                        <span className="badge badge-danger" style={{ fontSize: '0.68rem', padding: '2px 6px' }}>
-                          Déficit
-                        </span>
-                      </div>
-                      <p style={{ fontSize: '0.82rem', color: 'var(--text-secondary)', lineHeight: 1.45, margin: 0 }}>
-                        Compromisos totales: <strong>{formatSoles(cardsLiquidityAssessment.totalDueSoon)}</strong> · Saldo al cierre: {formatSoles(debitStats.projectedDebitBalanceMonthEnd)}.
-                      </p>
-                      <div style={{ fontSize: '0.74rem', color: 'var(--text-muted)', marginTop: '4px' }}>
-                        Requiere provisión de fondos para cubrir obligaciones del período.
-                      </div>
-                    </div>
-                  );
-                }
-
-                return (
-                  <div className="advisor-covered-callout">
-                    <CheckCircle2 size={16} color="var(--accent-success)" style={{ flexShrink: 0 }} />
-                    <span>
-                      Próximos pagos de tarjeta (<strong>{formatSoles(cardsLiquidityAssessment.totalDueSoon)}</strong>) cubiertos con liquidez proyectada.
-                    </span>
-                  </div>
-                );
-              })()}
             </div>
           )}
 

@@ -176,7 +176,7 @@ export const PaymentModal: React.FC = () => {
       return {
         value: `INSTALLMENT_PLAN:${plan.planId}`,
         label: plan.description,
-        subtitle: `${plan.remainingInstallments} cuotas de ${quotaStr} • Saldo: ${totalStr}`,
+        subtitle: `${plan.remainingInstallments} cuotas de ${quotaStr} • Suman ${totalStr}`,
         icon: <TrendingUp size={15} style={{ color: 'var(--accent-brand)' }} />
       };
     }) : []),
@@ -561,7 +561,7 @@ export const PaymentModal: React.FC = () => {
                       <strong style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{selectedPlan.remainingInstallments} × {formatPlanAmt(selectedPlan.monthlyAmount)}</strong>
                     </div>
                     <div>
-                      <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Saldo actual</span>
+                      <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Por pagar en cuotas</span>
                       <strong style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{formatPlanAmt(selectedPlan.remainingDebt)}</strong>
                     </div>
                   </div>

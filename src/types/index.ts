@@ -435,6 +435,14 @@ export interface ActiveInstallmentPlanInfo {
   currency: CurrencyCode;
   nextDueDate?: string;
   futureTransactionIds?: string[];
+  /** Precio de la compra (sin intereses). */
+  purchaseAmount?: number;
+  /** Lo que suman todas las cuotas del plan, con intereses. */
+  totalWithInterest?: number;
+  totalInterest?: number;
+  hasInterest?: boolean;
+  /** Deuda del plan hoy, como la muestra el banco: cuotas facturadas sin pagar + capital de las que faltan facturar. */
+  currentDebt?: number;
 }
 
 export interface ApplyPrepaymentParams {

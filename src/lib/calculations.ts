@@ -1812,6 +1812,195 @@ export function computeFinancialHealthScore(params: {
   };
 }
 
+// ==========================================
+// COMPRAS EN CUOTAS CON INTERESES: CAPITAL E INTERÉS DE CADA CUOTA
+// ==========================================
+
+/** Capital e interés de una cuota, en la moneda del plan. */
+export interface InstallmentSplit {
+  capital: number;
+  interest: number;
+}
+
+/** Desglose de un plan de cuotas: precio, total con intereses y capital/interés por cuota. */
+export interface InstallmentPlanBreakdown {
+  purchaseAmount: number;
+  totalWithInterest: number;
+  totalInterest: number;
+  hasInterest: boolean;
+  /** TEA usada para separar capital e interés (0.4 = 40%). null si el plan no tiene intereses o no se pudo calcular. */
+  annualRate: number | null;
+  /** Capital e interés por id de cuota. Vacío si no se pudo reconstruir el cronograma. */
+  splits: Map<string, InstallmentSplit>;
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+
+const daysBetween = (fromStr: string, toStr: string): number => {
+  const [y1, m1, d1] = fromStr.split('-').map(Number);
+  const [y2, m2, d2] = toStr.split('-').map(Number);
+  return Math.round((Date.UTC(y2, m2 - 1, d2) - Date.UTC(y1, m1 - 1, d1)) / 86400000);
+};
+
+/**
+ * Reconstruye el cronograma de una compra en cuotas como lo hace el banco:
+ * cuota fija, interés diario con la TEA (año de 360 días) sobre el capital que
+ * falta, desde la fecha de compra (contando ese día) hasta el primer vencimiento,
+ * y luego de vencimiento a vencimiento. La TEA se deduce de la cuota registrada.
+ *
+ * Verificado con un estado de cuenta real: S/ 5,499.00 en 12 cuotas de S/ 551.07
+ * (TEA 40%, compra 21/12, primer pago 25/01) da S/ 362.90 de capital y S/ 188.17
+ * de interés en la cuota 1, igual que el banco.
+ *
+ * Si el plan tuvo un prepago o le faltan cuotas, no se separa el interés (splits vacío).
+ */
+export function computeInstallmentPlanBreakdown(
+  planTxs: Transaction[],
+  card?: PaymentMethod
+): InstallmentPlanBreakdown | null {
+  const txs = planTxs.filter(t => !t.isRefund);
+  if (txs.length === 0) return null;
+  const currency = txs[0].currency || 'PEN';
+  const amt = (t: Transaction) => (currency === 'USD' ? (t.originalAmount || 0) : (t.amountPen || 0));
+
+  const sorted = [...txs].sort((a, b) =>
+    (a.currentInstallment || 0) - (b.currentInstallment || 0) ||
+    (a.paymentDueDate || a.date).localeCompare(b.paymentDueDate || b.date)
+  );
+
+  let purchaseAmount = Number(sorted.find(t => t.originalTotalAmount && t.originalTotalAmount > 0)?.originalTotalAmount || 0);
+  if (!(purchaseAmount > 0)) {
+    const m = sorted.map(t => (t.notes || '').match(/\[origTotal:([\d.]+)\]/)).find(Boolean);
+    purchaseAmount = m ? parseFloat(m[1]) : 0;
+  }
+
+  const n = Math.max(...sorted.map(t => t.totalInstallments || 0), 0);
+  const totalWithInterest = round2(sorted.reduce((s, t) => s + amt(t), 0));
+  const complete =
+    n > 0 &&
+    sorted.length === n &&
+    sorted.every((t, i) => (t.currentInstallment || 0) === i + 1) &&
+    !sorted.some(t => (t.notes || '').includes('[prepago:'));
+
+  if (!(purchaseAmount > 0) || !complete) {
+    return {
+      purchaseAmount: purchaseAmount > 0 ? purchaseAmount : totalWithInterest,
+      totalWithInterest,
+      totalInterest: purchaseAmount > 0 ? Math.max(0, round2(totalWithInterest - purchaseAmount)) : 0,
+      hasInterest: purchaseAmount > 0 && totalWithInterest > purchaseAmount + 0.01 * n,
+      annualRate: null,
+      splits: new Map()
+    };
+  }
+
+  const totalInterest = Math.max(0, round2(totalWithInterest - purchaseAmount));
+  const hasInterest = totalWithInterest > purchaseAmount + 0.01 * n;
+  const splits = new Map<string, InstallmentSplit>();
+
+  if (!hasInterest) {
+    sorted.forEach(t => splits.set(t.id, { capital: amt(t), interest: 0 }));
+    return { purchaseAmount, totalWithInterest, totalInterest, hasInterest, annualRate: 0, splits };
+  }
+
+  // Vencimientos nominales (el día de pago de la tarjeta, sin mover por feriados)
+  const dueDates = sorted.map(t => {
+    const due = t.paymentDueDate || t.date;
+    if (!card?.paymentDueDay) return due;
+    const [y, m] = due.split('-').map(Number);
+    const day = Math.min(card.paymentDueDay, getDaysInMonth(y, m));
+    return `${y}-${m.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}`;
+  });
+  const periods = dueDates.map((d, i) => (i === 0 ? daysBetween(sorted[0].date, d) + 1 : daysBetween(dueDates[i - 1], d)));
+  if (periods.some(p => p <= 0)) {
+    return { purchaseAmount, totalWithInterest, totalInterest, hasInterest, annualRate: null, splits };
+  }
+  const amounts = sorted.map(amt);
+
+  const finalBalance = (rate: number): number => {
+    let bal = purchaseAmount;
+    for (let k = 0; k < n; k++) {
+      bal = bal * Math.pow(1 + rate, periods[k] / 360) - amounts[k];
+    }
+    return bal;
+  };
+
+  let lo = 0;
+  let hi = 10;
+  if (finalBalance(hi) < 0) {
+    return { purchaseAmount, totalWithInterest, totalInterest, hasInterest, annualRate: null, splits };
+  }
+  for (let i = 0; i < 200; i++) {
+    const mid = (lo + hi) / 2;
+    if (finalBalance(mid) > 0) hi = mid;
+    else lo = mid;
+  }
+  let rate = (lo + hi) / 2;
+  // Los bancos publican la TEA con dos decimales (40.00%): si la tasa deducida
+  // está a menos de 0.005 puntos de una así, se usa esa.
+  const snapped = Math.round(rate * 10000) / 10000;
+  if (Math.abs(snapped - rate) < 0.00005) rate = snapped;
+
+  let bal = purchaseAmount;
+  for (let k = 0; k < n; k++) {
+    const t = sorted[k];
+    if (k === n - 1) {
+      const capital = round2(bal);
+      splits.set(t.id, { capital, interest: round2(amounts[k] - capital) });
+      break;
+    }
+    const interest = round2(bal * (Math.pow(1 + rate, periods[k] / 360) - 1));
+    const capital = round2(amounts[k] - interest);
+    if (capital <= 0) {
+      return { purchaseAmount, totalWithInterest, totalInterest, hasInterest, annualRate: null, splits: new Map() };
+    }
+    splits.set(t.id, { capital, interest });
+    bal = round2(bal - capital);
+  }
+
+  return { purchaseAmount, totalWithInterest, totalInterest, hasInterest, annualRate: rate, splits };
+}
+
+/** true si la cuota ya salió en un estado de cuenta (su corte ya pasó). */
+export function isInstallmentBilled(t: Transaction, card: PaymentMethod | undefined, todayStr: string): boolean {
+  const due = t.paymentDueDate || (card ? calculatePaymentDueDate(t.date, card) : t.date);
+  if (!card || card.type !== 'credit') return due <= todayStr;
+  const { closeDate } = getCardCycleBillingDates(due.slice(0, 7), card);
+  return closeDate <= todayStr;
+}
+
+/**
+ * Lo que el banco cuenta como deuda por cada cuota aún no facturada de una compra
+ * con intereses: solo su capital. El interés de una cuota se cobra recién cuando
+ * sale en el estado de cuenta, así que no es deuda antes de eso.
+ * Devuelve, por id de cuota, el monto en la moneda del plan y su equivalente en soles.
+ */
+export function getUnbilledInstallmentDebt(
+  transactions: Transaction[],
+  card: PaymentMethod | undefined,
+  todayStr: string
+): Map<string, { original: number; pen: number }> {
+  const result = new Map<string, { original: number; pen: number }>();
+  const installmentTxs = transactions.filter(t => isInstallmentTx(t) && !t.isRefund);
+  const groups = new Map<string, Transaction[]>();
+  for (const t of installmentTxs) {
+    const pid = getInstallmentPlanId(t, installmentTxs);
+    const list = groups.get(pid) || [];
+    list.push(t);
+    groups.set(pid, list);
+  }
+  groups.forEach(planTxs => {
+    const breakdown = computeInstallmentPlanBreakdown(planTxs, card);
+    if (!breakdown || !breakdown.hasInterest || breakdown.splits.size === 0) return;
+    for (const t of planTxs) {
+      const split = breakdown.splits.get(t.id);
+      if (!split || isInstallmentBilled(t, card, todayStr)) continue;
+      const pen = t.currency === 'USD' ? round2(split.capital * (t.exchangeRate || FALLBACK_USD_PEN_RATE)) : split.capital;
+      result.set(t.id, { original: split.capital, pen });
+    }
+  });
+  return result;
+}
+
 /**
  * Resumen de Deuda y Estado por Tarjeta de Crédito
  */
@@ -1890,17 +2079,26 @@ export function calculateCardsDebtSummary(
       .reduce((acc, curr) => acc + (curr.isRefund ? -Math.abs(curr.originalAmount) : curr.originalAmount), 0);
 
     // 1.b CUOTAS PENDIENTES DE COMPRAS EN CUOTAS ACTIVAS (Compromiso de línea bancaria)
-    // En la operativa bancaria, el 100% del saldo pendiente de una compra en cuotas bloquea la línea de crédito
-    // y constituye deuda viva desde el momento de la compra (iniciando en la Cuota 1 hasta la última cuota).
+    // Como lo muestra el banco: las cuotas ya facturadas cuentan completas (capital + interés)
+    // y las que aún no se facturan cuentan solo por su capital. El interés de una cuota futura
+    // no es deuda hasta que sale en el estado de cuenta, y si prepagas no lo pagas.
+    const unbilledInstallmentDebt = getUnbilledInstallmentDebt(
+      allTransactions.filter(t => matchesCard(t.paymentMethodId)),
+      card,
+      todayStr
+    );
+    const installmentDebtPen = (t: Transaction) => unbilledInstallmentDebt.get(t.id)?.pen ?? t.amountPen;
+    const installmentDebtOriginal = (t: Transaction) => unbilledInstallmentDebt.get(t.id)?.original ?? t.originalAmount;
+
     const futureInstallmentTxsPen = allTransactions
       .filter(t => matchesCard(t.paymentMethodId) && isTxPendingInstallment(t) && t.currency !== 'USD');
     const futureInstallmentsPen = futureInstallmentTxsPen
-      .reduce((acc, curr) => acc + (curr.isRefund ? -Math.abs(curr.amountPen) : curr.amountPen), 0);
+      .reduce((acc, curr) => acc + installmentDebtPen(curr), 0);
 
     const futureInstallmentTxsUsd = allTransactions
       .filter(t => matchesCard(t.paymentMethodId) && isTxPendingInstallment(t) && t.currency === 'USD');
     const futureInstallmentsUsd = futureInstallmentTxsUsd
-      .reduce((acc, curr) => acc + (curr.isRefund ? -Math.abs(curr.originalAmount) : curr.originalAmount), 0);
+      .reduce((acc, curr) => acc + installmentDebtOriginal(curr), 0);
 
     const activeInstallmentPlans = new Set<string>();
     allTransactions
@@ -1946,8 +2144,8 @@ export function calculateCardsDebtSummary(
     if (totalAccumulatedDebtUsd > 0.009) {
       let coveredUsd = paidToDateUsd;
       for (const t of usdTransactionsToDate) {
-        const txUsd = t.isRefund ? -Math.abs(t.originalAmount || 0) : (t.originalAmount || 0);
-        const txPen = t.isRefund ? -Math.abs(t.amountPen || 0) : (t.amountPen || 0);
+        const txUsd = t.isRefund ? -Math.abs(t.originalAmount || 0) : (installmentDebtOriginal(t) || 0);
+        const txPen = t.isRefund ? -Math.abs(t.amountPen || 0) : (installmentDebtPen(t) || 0);
         if (coveredUsd >= txUsd) {
           // Ya cubierto por abonos previos
           coveredUsd -= txUsd;
@@ -2373,6 +2571,15 @@ export function getActiveInstallmentPlansForCard(
     const monthlyAmount = currency === 'USD' ? (firstPending.originalAmount || 0) : (firstPending.amountPen || 0);
     const nextDueDate = firstPending.paymentDueDate || (targetCard ? calculatePaymentDueDate(firstPending.date, targetCard) : firstPending.date);
 
+    const breakdown = computeInstallmentPlanBreakdown(groupTxs, targetCard);
+    const currentDebt = Math.round(
+      pendingTxs.reduce((sum, t) => {
+        const full = currency === 'USD' ? (t.originalAmount || 0) : (t.amountPen || 0);
+        const split = breakdown?.hasInterest ? breakdown.splits.get(t.id) : undefined;
+        return sum + (split && !isInstallmentBilled(t, targetCard, todayStr) ? split.capital : full);
+      }, 0) * 100
+    ) / 100;
+
     results.push({
       planId,
       description,
@@ -2383,7 +2590,12 @@ export function getActiveInstallmentPlansForCard(
       remainingDebt,
       currency,
       nextDueDate,
-      futureTransactionIds: pendingTxs.map(t => t.id)
+      futureTransactionIds: pendingTxs.map(t => t.id),
+      purchaseAmount: breakdown?.purchaseAmount,
+      totalWithInterest: breakdown?.totalWithInterest,
+      totalInterest: breakdown?.totalInterest,
+      hasInterest: breakdown?.hasInterest,
+      currentDebt
     });
   });
 

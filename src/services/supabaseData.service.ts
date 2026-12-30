@@ -339,8 +339,11 @@ export class SupabaseDataService {
       if (!monthlyPeriodId) return false;
 
       let finalNotes = tx.notes || '';
-      if (tx.paymentMethodId && !finalNotes.includes('[pmId:')) {
-        finalNotes = finalNotes ? `${finalNotes} [pmId:${tx.paymentMethodId}]` : `[pmId:${tx.paymentMethodId}]`;
+      if (tx.paymentMethodId) {
+        // La etiqueta de respaldo siempre sigue a la tarjeta actual (si se cambió de tarjeta, se actualiza)
+        finalNotes = finalNotes.includes('[pmId:')
+          ? finalNotes.replace(/\[pmId:[^\]]*\]/g, `[pmId:${tx.paymentMethodId}]`)
+          : (finalNotes ? `${finalNotes} [pmId:${tx.paymentMethodId}]` : `[pmId:${tx.paymentMethodId}]`);
       }
       if (tx.isRefund && !finalNotes.includes('[isRefund:true]')) {
         finalNotes = finalNotes ? `${finalNotes} [isRefund:true]` : `[isRefund:true]`;
@@ -455,8 +458,11 @@ export class SupabaseDataService {
 
     try {
       let finalNotes = tx.notes || '';
-      if (tx.paymentMethodId && !finalNotes.includes('[pmId:')) {
-        finalNotes = finalNotes ? `${finalNotes} [pmId:${tx.paymentMethodId}]` : `[pmId:${tx.paymentMethodId}]`;
+      if (tx.paymentMethodId) {
+        // La etiqueta de respaldo siempre sigue a la tarjeta actual (si se cambió de tarjeta, se actualiza)
+        finalNotes = finalNotes.includes('[pmId:')
+          ? finalNotes.replace(/\[pmId:[^\]]*\]/g, `[pmId:${tx.paymentMethodId}]`)
+          : (finalNotes ? `${finalNotes} [pmId:${tx.paymentMethodId}]` : `[pmId:${tx.paymentMethodId}]`);
       }
       if (tx.isRefund) {
         if (!finalNotes.includes('[isRefund:true]')) {

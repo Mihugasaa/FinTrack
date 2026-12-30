@@ -93,6 +93,8 @@ export function useTransactions({
   const [installmentsCount, setInstallmentsCount] = useState('3');
   const [hasInterest, setHasInterest] = useState(false);
   const [monthlyInstallmentAmount, setMonthlyInstallmentAmount] = useState('');
+  // Al cambiar la tarjeta de un gasto recurrente: aplicar solo a este mes o también a los siguientes
+  const [recurringMethodScope, setRecurringMethodScope] = useState<'' | 'this' | 'forward'>('');
 
   const [aiSuggestion, setAiSuggestion] = useState<AiSuggestion | null>(null);
 
@@ -344,6 +346,7 @@ export function useTransactions({
     setInstallmentsCount('3');
     setHasInterest(false);
     setMonthlyInstallmentAmount('');
+    setRecurringMethodScope('');
     setIsExpenseModalOpen(true);
   };
 
@@ -384,6 +387,7 @@ export function useTransactions({
     setInstallmentsCount(tx.totalInstallments ? tx.totalInstallments.toString() : '3');
     setHasInterest(!!tx.hasInterest);
     setMonthlyInstallmentAmount('');
+    setRecurringMethodScope('');
     setIsExpenseModalOpen(true);
   };
 
@@ -576,6 +580,18 @@ export function useTransactions({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingTransactionId, isRecurring, transactions]);
 
+  // Al editar un gasto recurrente y cambiarle la tarjeta, hay que preguntar si el
+  // cambio es solo para este mes o también para los meses siguientes.
+  const recurringMethodChangeCopiesCount = useMemo(() => {
+    if (!editingTransactionId || !isRecurring) return 0;
+    const tx = transactions.find(t => t.id === editingTransactionId);
+    if (!tx || !tx.isFixedSubscription) return 0;
+    const originalMethodId = resolvePaymentMethod(tx, paymentMethods)?.id || tx.paymentMethodId;
+    if (!selectedMethodId || originalMethodId === selectedMethodId) return 0;
+    return getFutureRecurringCopies(tx).length;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editingTransactionId, isRecurring, selectedMethodId, transactions, paymentMethods]);
+
   const handleCreateTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!desc || !amount || isSubmittingExpense) return;
@@ -585,6 +601,8 @@ export function useTransactions({
     if (isNaN(parsedAmount) || parsedAmount <= 0) return;
     const parsedTc = parseFloat(exchangeRate);
     if (currency === 'USD' && (isNaN(parsedTc) || parsedTc <= 0)) return;
+    // Cambio de tarjeta en un gasto recurrente: sin elegir el alcance no se guarda
+    if (recurringMethodChangeCopiesCount > 0 && !recurringMethodScope) return;
 
     setIsSubmittingExpense(true);
 
@@ -687,6 +705,30 @@ export function useTransactions({
         );
         // PUT a Supabase en la nube
         SupabaseDataService.updateTransaction(updatedTx);
+
+        // Cambio de tarjeta de un gasto recurrente "de este mes en adelante": los cargos
+        // de los meses siguientes pasan a la nueva tarjeta con su fecha de pago según su ciclo.
+        if (isRecurring && currentTx?.isFixedSubscription && recurringMethodChangeCopiesCount > 0 && recurringMethodScope === 'forward') {
+          const movedCopies = getFutureRecurringCopies(currentTx).map(copy => {
+            const copyNotes = (copy.notes || '')
+              .replace(/\[manualDueDate:true\]/g, '')
+              .replace(/\[pmId:[^\]]*\]/g, `[pmId:${selectedMethodId}]`)
+              .replace(/\s{2,}/g, ' ')
+              .trim();
+            return {
+              ...copy,
+              paymentMethodId: selectedMethodId,
+              paymentDueDate: calculatePaymentDueDate(copy.date, method),
+              hasCustomDueDate: false,
+              notes: copyNotes || undefined
+            } as Transaction;
+          });
+          if (movedCopies.length > 0) {
+            const movedMap = new Map(movedCopies.map(t => [t.id, t]));
+            setTransactions(prev => deduplicateTransactions(prev.map(t => movedMap.get(t.id) || t)));
+            movedCopies.forEach(t => SupabaseDataService.updateTransaction(t));
+          }
+        }
 
         // Si dejó de ser recurrente, se quitan sus copias de los meses siguientes
         if (!isRecurring && currentTx?.isFixedSubscription) {
@@ -968,6 +1010,9 @@ export function useTransactions({
     handleCreateTransaction,
     deleteTransactionById,
     deleteTransactionAndFuture,
-    futureRecurringCopiesCount
+    futureRecurringCopiesCount,
+    recurringMethodChangeCopiesCount,
+    recurringMethodScope,
+    setRecurringMethodScope
   };
 }

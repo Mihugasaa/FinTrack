@@ -248,7 +248,7 @@ export const CardsTab: React.FC = () => {
                       <>
                         <span className="debt-summary-sep">•</span>
                         <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                          Cuotas futuras diferidas: <strong className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>{formatSoles(futureDebtTotal)}</strong>
+                          En compras en cuotas: <strong className="tabular-nums" style={{ color: 'var(--text-secondary)' }}>{formatSoles(futureDebtTotal)}</strong>
                         </span>
                       </>
                     );
@@ -356,13 +356,13 @@ export const CardsTab: React.FC = () => {
                         <span className="text-success">A favor en cuenta</span>
                       ) : card.totalAccumulatedDebt > 0 ? (
                         <>
-                          <span className="text-muted" title={card.futureInstallmentsDebt ? `Incluye ${formatSoles(card.futureInstallmentsDebt)} en cuotas diferidas no facturadas` : undefined}>
+                          <span className="text-muted" title={card.futureInstallmentsDebt ? `Incluye ${formatSoles(card.futureInstallmentsDebt)} de compras en cuotas, sin los intereses que aún no te cobran` : undefined}>
                             {usedPercent.toFixed(0)}% de línea utilizada
                           </span>
                           {card.futureInstallmentsDebt && card.futureInstallmentsDebt > 0 ? (
                             <span
                               className="card-zen-installments-pill"
-                              title={`Incluye ${formatSoles(card.futureInstallmentsDebt)} en cuotas diferidas no facturadas`}
+                              title={`Incluye ${formatSoles(card.futureInstallmentsDebt)} de compras en cuotas, sin los intereses que aún no te cobran`}
                             >
                               {card.totalInstallmentPlansCount || 1} plan{card.totalInstallmentPlansCount !== 1 ? 'es' : ''} en cuotas
                             </span>

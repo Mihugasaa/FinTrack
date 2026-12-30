@@ -8,6 +8,8 @@ import { AIIntelligenceService } from '@/services/aiIntelligence.service';
 import { CurrencyCode } from '@/types';
 import { useFinance } from '@/contexts/FinanceContext';
 import { useSwipeToDismiss } from '@/hooks/useSwipeToDismiss';
+import { computeInstallmentPlanBreakdown, getInstallmentPlanId, isInstallmentTx } from '@/lib/calculations';
+import { resolvePaymentMethod } from '@/lib/utils';
 
 export const ExpenseModal: React.FC = () => {
   const {
@@ -34,6 +36,13 @@ export const ExpenseModal: React.FC = () => {
     isRecurring,
     setIsRecurring,
     futureRecurringCopiesCount,
+    recurringMethodChangeCopiesCount,
+    recurringMethodScope,
+    setRecurringMethodScope,
+    transactions,
+    getActiveInstallmentPlansForCard,
+    cardPayments,
+    cardAmortization,
     amount,
     setAmount,
     currency,
@@ -69,6 +78,34 @@ export const ExpenseModal: React.FC = () => {
   const onClose = () => setIsExpenseModalOpen(false);
   const onSubmit = handleCreateTransaction;
   const { modalBoxRef, dragHandleProps } = useSwipeToDismiss({ onClose });
+
+  // Detalle de la compra en cuotas que se está editando: precio, total con intereses y lo que se debe hoy
+  const installmentDetail = React.useMemo(() => {
+    if (!editingTransactionId) return null;
+    const tx = transactions.find(t => t.id === editingTransactionId);
+    if (!tx || tx.isRefund || !isInstallmentTx(tx)) return null;
+    const card = paymentMethods.find(p => p.id === tx.paymentMethodId);
+    const planId = getInstallmentPlanId(tx, transactions);
+    const planTxs = transactions.filter(t => t.paymentMethodId === tx.paymentMethodId && isInstallmentTx(t) && getInstallmentPlanId(t, transactions) === planId);
+    const breakdown = computeInstallmentPlanBreakdown(planTxs, card);
+    if (!breakdown) return null;
+    const activePlan = getActiveInstallmentPlansForCard(tx.paymentMethodId, transactions, paymentMethods, undefined, cardPayments, cardAmortization)
+      .find(p => p.planId === planId);
+    return {
+      currency: tx.currency,
+      count: Math.max(planTxs.length, tx.totalInstallments || 0),
+      breakdown,
+      currentDebt: activePlan ? (activePlan.currentDebt ?? activePlan.remainingDebt) : 0,
+      split: breakdown.hasInterest ? breakdown.splits.get(tx.id) : undefined
+    };
+  }, [editingTransactionId, transactions, paymentMethods, cardPayments, cardAmortization, getActiveInstallmentPlansForCard]);
+
+  const previousMethodName = React.useMemo(() => {
+    const tx = editingTransactionId ? transactions.find(t => t.id === editingTransactionId) : undefined;
+    return (tx && resolvePaymentMethod(tx, paymentMethods)?.name) || 'la tarjeta de antes';
+  }, [editingTransactionId, transactions, paymentMethods]);
+
+  const formatPlanMoney = (value: number, cur: CurrencyCode) => (cur === 'USD' ? `$${value.toFixed(2)}` : formatSoles(value));
 
   return (
     <div
@@ -444,6 +481,39 @@ export const ExpenseModal: React.FC = () => {
             </div>
           </div>
 
+          {recurringMethodChangeCopiesCount > 0 && (
+            <div className="form-group">
+              <label className="form-label">¿Desde cuándo pagas con {paymentMethods.find(p => p.id === selectedMethodId)?.name || 'esta tarjeta'}?</label>
+              <div className="segment-tabs-nav" role="radiogroup" aria-label="Alcance del cambio de tarjeta" style={{ marginBottom: 0 }}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={recurringMethodScope === 'this'}
+                  className={`segment-tab-btn${recurringMethodScope === 'this' ? ' active' : ''}`}
+                  onClick={() => setRecurringMethodScope('this')}
+                >
+                  Solo este mes
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={recurringMethodScope === 'forward'}
+                  className={`segment-tab-btn${recurringMethodScope === 'forward' ? ' active' : ''}`}
+                  onClick={() => setRecurringMethodScope('forward')}
+                >
+                  Este mes y los siguientes
+                </button>
+              </div>
+              <span className="modal-footnote-note">
+                {recurringMethodScope === 'forward'
+                  ? 'Los cargos de los meses siguientes también pasan a esta tarjeta, con la fecha de pago que le corresponde.'
+                  : recurringMethodScope === 'this'
+                    ? `Los meses siguientes se siguen cobrando en ${previousMethodName}.`
+                    : 'Elige una opción para guardar.'}
+              </span>
+            </div>
+          )}
+
           <div className="form-group">
             <label className="form-label">{isRefundMode ? 'Fecha del Reembolso' : 'Fecha de Compra'}</label>
             <CustomDatePicker
@@ -502,6 +572,42 @@ export const ExpenseModal: React.FC = () => {
                   </span>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* Detalle de una compra en cuotas ya registrada */}
+          {installmentDetail && (
+            <div className="installment-section-box">
+              <div style={{ fontWeight: 600, fontSize: '0.85rem', color: 'var(--text-primary)', marginBottom: '8px' }}>
+                Compra en {installmentDetail.count} cuotas
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
+                <div>
+                  <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Precio</span>
+                  <strong className="tabular-nums" style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{formatPlanMoney(installmentDetail.breakdown.purchaseAmount, installmentDetail.currency)}</strong>
+                </div>
+                <div>
+                  <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Debes hoy</span>
+                  <strong className="tabular-nums" style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{formatPlanMoney(installmentDetail.currentDebt, installmentDetail.currency)}</strong>
+                </div>
+                {installmentDetail.breakdown.hasInterest && (
+                  <>
+                    <div>
+                      <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Total con intereses</span>
+                      <strong className="tabular-nums" style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{formatPlanMoney(installmentDetail.breakdown.totalWithInterest, installmentDetail.currency)}</strong>
+                    </div>
+                    <div>
+                      <span style={{ display: 'block', fontSize: '0.68rem', color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Intereses</span>
+                      <strong className="tabular-nums" style={{ fontSize: '0.84rem', color: 'var(--text-primary)' }}>{formatPlanMoney(installmentDetail.breakdown.totalInterest, installmentDetail.currency)}</strong>
+                    </div>
+                  </>
+                )}
+              </div>
+              {installmentDetail.split && (
+                <span className="modal-footnote-note" style={{ display: 'block', marginTop: '8px' }}>
+                  Esta cuota: {formatPlanMoney(installmentDetail.split.capital, installmentDetail.currency)} de la compra y {formatPlanMoney(installmentDetail.split.interest, installmentDetail.currency)} de intereses.
+                </span>
+              )}
             </div>
           )}
 
@@ -583,6 +689,18 @@ export const ExpenseModal: React.FC = () => {
                             ? parseFloat(monthlyInstallmentAmount)
                             : (parseFloat(amount || '0') / (parseInt(installmentsCount, 10) || 1)) * (currency === 'USD' ? parseFloat(exchangeRate || '1') : 1)
                         )} al mes</strong>, según el ciclo de tu tarjeta.
+                        {(() => {
+                          const count = parseInt(installmentsCount, 10) || 0;
+                          const monthly = parseFloat(monthlyInstallmentAmount);
+                          const price = parseFloat(amount || '0');
+                          if (!hasInterest || !(monthly > 0) || !(price > 0) || count <= 0) return null;
+                          const total = Math.round(monthly * count * 100) / 100;
+                          const interest = Math.round((total - price) * 100) / 100;
+                          if (interest <= 0) return null;
+                          return (
+                            <> En total pagas {formatPlanMoney(total, currency)}, de los cuales {formatPlanMoney(interest, currency)} son intereses.</>
+                          );
+                        })()}
                       </div>
                     </div>
                   )}
@@ -681,7 +799,7 @@ export const ExpenseModal: React.FC = () => {
               id="btn-save-expense"
               type="submit"
               className="btn-primary"
-              disabled={isSubmittingExpense}
+              disabled={isSubmittingExpense || (recurringMethodChangeCopiesCount > 0 && !recurringMethodScope)}
             >
               {isSubmittingExpense
                 ? 'Guardando...'

@@ -437,7 +437,10 @@ function useFinanceController() {
     handleCreateTransaction,
     deleteTransactionById,
     deleteTransactionAndFuture,
-    futureRecurringCopiesCount
+    futureRecurringCopiesCount,
+    recurringMethodChangeCopiesCount,
+    recurringMethodScope,
+    setRecurringMethodScope
   } = useTransactions({
     monthKey,
     currentUser,
@@ -2858,6 +2861,9 @@ function useFinanceController() {
     deleteTransactionById,
     deleteTransactionAndFuture,
     futureRecurringCopiesCount,
+    recurringMethodChangeCopiesCount,
+    recurringMethodScope,
+    setRecurringMethodScope,
     handleDeleteTransaction,
     promptDeleteTransaction,
 
